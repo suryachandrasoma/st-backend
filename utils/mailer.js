@@ -10,6 +10,11 @@ const transporter = nodemailer.createTransport({
   }
 });
 
+// log transporter-level errors
+transporter.on && transporter.on('error', (err) => {
+  console.error('Transporter error event:', err && err.code ? `${err.code} - ${err.message}` : err);
+});
+
 // Verify transporter on startup so DNS/auth issues surface immediately
 transporter.verify()
   .then(() => console.log('SMTP transporter verified and ready'))
@@ -24,6 +29,7 @@ async function sendOtpEmail({ to, otp }) {
     <p>If you didn't request this, ignore this email.</p>
   `;
   try {
+    console.log('📧 Sending OTP email to:', to);
     const info = await transporter.sendMail({
       from: process.env.FROM_EMAIL,
       to,

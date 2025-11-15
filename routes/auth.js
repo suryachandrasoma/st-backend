@@ -9,6 +9,19 @@ const { sendOtpEmail } = require('../utils/mailer');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
 
+// Middleware to verify JWT token
+const verifyToken = (req, res, next) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ ok: false, message: 'Token required' });
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = decoded;
+    next();
+  } catch (err) {
+    res.status(401).json({ ok: false, message: 'Invalid token' });
+  }
+};
+
 const otpLimiter = rateLimit({
   windowMs: 2 * 60 * 1000, // 2 minutes
   max: 5,
@@ -103,8 +116,20 @@ router.post('/initiate-signup', otpLimiter, async (req, res, next) => {
     });
     await temp.save();
 
-    // Send OTP email (async)
-    await sendOtpEmail({ to: value.email, otp });
+    // Send OTP email (async) and handle failures gracefully
+    try {
+      const mailRes = await sendOtpEmail({ to: value.email, otp });
+      if (!mailRes || mailRes.ok === false) {
+        console.error('❌ initiate-signup: OTP send failed', mailRes);
+        // cleanup temp registration to avoid dangling sessions
+        await TempRegistration.findByIdAndDelete(temp._id);
+        return res.status(502).json({ ok: false, message: 'Failed to send OTP email', details: mailRes });
+      }
+    } catch (mailErr) {
+      console.error('❌ initiate-signup: sendOtpEmail threw', mailErr);
+      await TempRegistration.findByIdAndDelete(temp._id);
+      return res.status(502).json({ ok: false, message: 'Failed to send OTP email', error: String(mailErr) });
+    }
 
     // Return a temporary id (use temp._id as reference). Frontend must include tempId for verify.
     res.json({ ok: true, message: 'OTP sent to email', tempId: temp._id, ttlSeconds });
@@ -253,4 +278,126 @@ router.post('/verify-otp', otpLimiter, async (req, res, next) => {
   }
 });
 
+// --- Sign-in (Email OTP) ---
+// POST /api/auth/initiate-signin
+// Accepts { email } and sends an OTP to the email if request allowed.
+router.post('/initiate-signin', otpLimiter, async (req, res, next) => {
+  try {
+    const { email } = req.body;
+    if (!email) return res.status(400).json({ ok: false, message: 'Email is required' });
+
+    const normalizedEmail = String(email).trim().toLowerCase();
+    // Ensure an existing lead exists for this email (any source: callback or signup) before sending OTP
+    const existingLead = await Lead.findOne({ 'payload.email': normalizedEmail });
+    console.log('🔐 [initiate-signin] Email:', normalizedEmail, '| Found lead:', !!existingLead, existingLead ? `(source: ${existingLead.payload?.source})` : '');
+    if (!existingLead) {
+      console.log('❌ [initiate-signin] No lead found for this email, rejecting OTP request');
+      return res.status(404).json({ ok: false, code: 'no-lead', message: 'No account found for this email. Please sign up.' });
+    }
+    console.log('✅ [initiate-signin] Lead found, proceeding to send OTP');
+
+    // Create OTP
+    const otpLength = Number(process.env.OTP_LENGTH) || 6;
+    const otp = (Math.floor(Math.random() * (10 ** otpLength))).toString().padStart(otpLength, '0');
+    const otpHash = await bcrypt.hash(otp, 10);
+    const ttlSeconds = Number(process.env.OTP_TTL_SECONDS) || 120;
+    const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
+
+    // Remove previous temp registration for this email
+    await TempRegistration.deleteMany({ email: normalizedEmail });
+
+    const temp = new TempRegistration({ email: normalizedEmail, payload: { email: normalizedEmail, intent: 'signin' }, otpHash, expiresAt });
+    await temp.save();
+
+    try {
+      const mailRes = await sendOtpEmail({ to: normalizedEmail, otp });
+      if (!mailRes || mailRes.ok === false) {
+        console.error('❌ initiate-signin: OTP send failed', mailRes);
+        await TempRegistration.findByIdAndDelete(temp._id);
+        return res.status(502).json({ ok: false, message: 'Failed to send OTP email', details: mailRes });
+      }
+    } catch (mailErr) {
+      console.error('❌ initiate-signin: sendOtpEmail threw', mailErr);
+      await TempRegistration.findByIdAndDelete(temp._id);
+      return res.status(502).json({ ok: false, message: 'Failed to send OTP email', error: String(mailErr) });
+    }
+
+    res.json({ ok: true, message: 'OTP sent to email', tempId: temp._id, ttlSeconds });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/auth/verify-signin
+// Accepts { tempId, otp } and issues JWT if an existing Lead with this email is found.
+router.post('/verify-signin', otpLimiter, async (req, res, next) => {
+  try {
+    const { tempId, otp } = req.body;
+    if (!tempId || !otp) return res.status(400).json({ ok: false, message: 'tempId and otp are required' });
+
+    const temp = await TempRegistration.findById(tempId);
+    if (!temp) return res.status(400).json({ ok: false, message: 'OTP session not found or expired' });
+
+    if (new Date() > temp.expiresAt) {
+      await TempRegistration.findByIdAndDelete(tempId);
+      return res.status(400).json({ ok: false, message: 'OTP expired' });
+    }
+
+    const match = await bcrypt.compare(String(otp), temp.otpHash);
+    if (!match) return res.status(400).json({ ok: false, message: 'Invalid OTP' });
+
+    const normalizedEmail = String(temp.email || temp.payload?.email).trim().toLowerCase();
+
+    // Find an existing lead by email
+    const lead = await Lead.findOne({ 'payload.email': normalizedEmail });
+    if (!lead) {
+      // remove temp too
+      await TempRegistration.findByIdAndDelete(tempId);
+      return res.status(404).json({ ok: false, code: 'no-lead', message: 'No account found for this email. Please sign up.' });
+    }
+
+    // remove temp registration
+    await TempRegistration.findByIdAndDelete(tempId);
+
+    // issue JWT for the lead
+    const token = jwt.sign({ sub: lead._id, email: normalizedEmail, role: 'student' }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '7d' });
+
+    return res.json({ ok: true, message: 'Signin verified', leadID: lead.leadID, token });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Protected Route: Get Student Profile ---
+// GET /api/auth/profile
+// Requires: Authorization Bearer <token>
+router.get('/profile', verifyToken, async (req, res, next) => {
+  try {
+    // req.user.sub contains the lead._id from JWT
+    const leadId = req.user.sub;
+    const lead = await Lead.findById(leadId);
+    if (!lead) {
+      return res.status(404).json({ ok: false, message: 'Profile not found' });
+    }
+    return res.json({ ok: true, profile: lead });
+  } catch (err) {
+    next(err);
+  }
+});
+
 module.exports = router;
+
+// --- DEBUG: check lead by email (temporary) ---
+// GET /api/auth/debug/lead?email=...
+router.get('/debug/lead', async (req, res, next) => {
+  try {
+    const email = req.query.email;
+    if (!email) return res.status(400).json({ ok: false, message: 'email query required' });
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const lead = await Lead.findOne({ 'payload.email': normalizedEmail });
+    if (!lead) return res.json({ ok: true, found: false });
+    return res.json({ ok: true, found: true, lead: { leadID: lead.leadID, source: lead.payload?.source, payload: lead.payload } });
+  } catch (err) {
+    next(err);
+  }
+});
