@@ -50,25 +50,25 @@ router.post('/initiate-signup', otpLimiter, async (req, res, next) => {
     const emailToCheck = value.email ? String(value.email).trim().toLowerCase() : '';
     const phoneToCheck = value.phone ? String(value.phone).replace(/\D/g, '') : '';
     const dupQuery = [];
-    if (emailToCheck) dupQuery.push({ 'payload.email': emailToCheck });
-    if (phoneToCheck) dupQuery.push({ 'payload.phone': phoneToCheck });
+    if (emailToCheck) dupQuery.push({ email: emailToCheck });
+    if (phoneToCheck) dupQuery.push({ mobileNumbers: phoneToCheck });
     // debug log
     console.log('Signup duplicate-check:', { emailToCheck, phoneToCheck, dupQuery });
 
     if (dupQuery.length) {
       // find all matching leads so we can detect separate phone/email documents
       const matches = await Lead.find({ $or: dupQuery });
-      console.log('📋 Found matching leads:', matches.map(m => ({ leadID: m.leadID, source: m.payload?.source, phone: m.payload?.phone, email: m.payload?.email })));
+      console.log('📋 Found matching leads:', matches.map(m => ({ leadID: m.leadID, source: m.source, mobileNumbers: (m.mobileNumbers || []).join(','), email: m.email })));
       
-      const phoneMatch = matches.find(m => m.payload && m.payload.phone === phoneToCheck);
-      const emailMatch = matches.find(m => m.payload && m.payload.email === emailToCheck);
+      const phoneMatch = matches.find(m => Array.isArray(m.mobileNumbers) && m.mobileNumbers.includes(phoneToCheck));
+      const emailMatch = matches.find(m => m.email === emailToCheck);
 
-      console.log('🔍 Phone match:', phoneMatch ? { leadID: phoneMatch.leadID, source: phoneMatch.payload?.source } : 'none');
-      console.log('🔍 Email match:', emailMatch ? { leadID: emailMatch.leadID, source: emailMatch.payload?.source } : 'none');
+      console.log('🔍 Phone match:', phoneMatch ? { leadID: phoneMatch.leadID, source: phoneMatch.source, mobileNumbers: (phoneMatch.mobileNumbers||[]).join(',') } : 'none');
+      console.log('🔍 Email match:', emailMatch ? { leadID: emailMatch.leadID, source: emailMatch.source } : 'none');
 
       // If any match has source 'signup', we must prevent signup and ask to sign in
-      const phoneSignup = phoneMatch && phoneMatch.payload && phoneMatch.payload.source === 'signup';
-      const emailSignup = emailMatch && emailMatch.payload && emailMatch.payload.source === 'signup';
+      const phoneSignup = phoneMatch && phoneMatch.source === 'signup';
+      const emailSignup = emailMatch && emailMatch.source === 'signup';
 
       if (phoneSignup || emailSignup) {
         if (phoneSignup && emailSignup) {
@@ -83,13 +83,13 @@ router.post('/initiate-signup', otpLimiter, async (req, res, next) => {
       }
 
       // If phone matches an existing callback lead, ask user if they want to patch signup data into that lead
-      if (phoneMatch && phoneMatch.payload && phoneMatch.payload.source === 'callback') {
+      if (phoneMatch && phoneMatch.source === 'callback') {
         console.log('✅ Offering patch for callback lead:', phoneMatch.leadID);
         return res.json({ ok: true, action: 'patch', message: 'You have already requested a callback using this contact. Would you like to proceed and patch this signup information to your existing callback request?', leadID: phoneMatch.leadID });
       }
       
       // Fallback: if phone matches but source is undefined/missing, treat as callback (for backward compat with old leads)
-      if (phoneMatch && (!phoneMatch.payload || !phoneMatch.payload.source)) {
+      if (phoneMatch && !phoneMatch.source) {
         console.log('⚠️ Phone match has no source, treating as callback:', phoneMatch.leadID);
         return res.json({ ok: true, action: 'patch', message: 'You have already requested a callback using this contact. Would you like to proceed and patch this signup information to your existing callback request?', leadID: phoneMatch.leadID });
       }
@@ -150,11 +150,11 @@ router.post('/request-callback', async (req, res, next) => {
 
     const normalizedPhone = String(phone).replace(/\D/g, '');
 
-    // Check if a lead with this phone already exists
-    let existingLead = await Lead.findOne({ 'payload.phone': normalizedPhone });
+    // Check if a lead with this phone already exists (mobileNumbers array)
+    let existingLead = await Lead.findOne({ mobileNumbers: normalizedPhone });
     
     if (existingLead) {
-      const src = existingLead.payload && existingLead.payload.source;
+      const src = existingLead.source;
       if (src === 'signup') {
         return res.status(400).json({ ok: false, message: 'You have already registered using this contact. Please sign in.', leadID: existingLead.leadID, source: 'signup' });
       }
@@ -165,11 +165,12 @@ router.post('/request-callback', async (req, res, next) => {
       return res.status(400).json({ ok: false, message: 'A lead with this contact already exists.', leadID: existingLead.leadID });
     }
 
-    // Create a new lead using the same generator as signup
+    // Create a new lead with flat fields (store phone inside mobileNumbers array)
     const leadID = await generateLeadId();
     const lead = new Lead({
       leadID,
-      payload: { phone: normalizedPhone, source: 'callback' }
+      mobileNumbers: normalizedPhone ? [normalizedPhone] : [],
+      source: 'callback'
     });
     await lead.save();
 
@@ -196,31 +197,38 @@ router.post('/patch-signup-to-lead', async (req, res, next) => {
 
     const lead = await Lead.findOne({ leadID });
     if (!lead) return res.status(404).json({ ok: false, message: 'Lead not found' });
-    if (!lead.payload || lead.payload.source !== 'callback') {
+    if (lead.source !== 'callback') {
       return res.status(400).json({ ok: false, message: 'Lead is not a callback lead or already converted' });
     }
 
     // Check conflicts: ensure no other signup lead already uses this email/phone
     const conflictQueries = [];
-    if (normalizedEmail) conflictQueries.push({ 'payload.email': normalizedEmail, 'payload.source': 'signup' });
-    if (normalizedPhone) conflictQueries.push({ 'payload.phone': normalizedPhone, 'payload.source': 'signup' });
+    if (normalizedEmail) conflictQueries.push({ email: normalizedEmail, source: 'signup' });
+    if (normalizedPhone) conflictQueries.push({ mobileNumbers: normalizedPhone, source: 'signup' });
 
     if (conflictQueries.length) {
       const conflict = await Lead.findOne({ $and: [ { leadID: { $ne: leadID } }, { $or: conflictQueries } ] });
       if (conflict) return res.status(400).json({ ok: false, message: 'Conflict with existing signup. Please sign in.' });
     }
 
-    // Merge and update lead payload
-    const merged = Object.assign({}, lead.payload || {}, payload);
-    if (normalizedEmail) merged.email = normalizedEmail;
-    if (normalizedPhone) merged.phone = normalizedPhone;
-    merged.source = 'signup';
-
-    lead.payload = merged;
+    // Merge flat fields into lead using CRM mapping
+    if (normalizedEmail) lead.email = normalizedEmail;
+    if (normalizedPhone) {
+      // ensure mobileNumbers array exists and contains the normalizedPhone
+      lead.mobileNumbers = Array.isArray(lead.mobileNumbers) ? lead.mobileNumbers.slice() : [];
+      if (normalizedPhone && !lead.mobileNumbers.includes(normalizedPhone)) lead.mobileNumbers.push(normalizedPhone);
+    }
+    if (payload.fullName) lead.fullName = payload.fullName;
+    if (payload.city) lead.permanentLocation = payload.city;
+    if (payload.country) lead.planningToStudy = payload.country;
+    if (payload.university) lead.admittedUniversities = payload.university;
+    if (payload.intake) lead.courseStartMonth = payload.intake;
+    lead.source = 'signup';
+    
     await lead.save();
 
     // generate JWT token for the lead
-    const token = jwt.sign({ sub: lead._id, email: merged.email, role: 'student' }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '7d' });
+    const token = jwt.sign({ sub: lead._id, email: lead.email, role: 'student' }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '7d' });
 
     return res.json({ ok: true, message: 'Lead updated with signup info', leadID: lead.leadID, token });
   } catch (err) {
@@ -249,20 +257,24 @@ router.post('/verify-otp', otpLimiter, async (req, res, next) => {
       return res.status(400).json({ ok: false, message: 'Invalid OTP' });
     }
 
-    // OTP valid -> Create a Lead (no StudentUser). Payload contains signup details.
+    // OTP valid -> Create a Lead with flat fields. temp.payload contains signup details.
     const payload = temp.payload;
-    // normalize payload values for consistent storage
-    const normalizedPayload = Object.assign({}, payload);
-    if (normalizedPayload.email) normalizedPayload.email = String(normalizedPayload.email).trim().toLowerCase();
-    if (normalizedPayload.phone) normalizedPayload.phone = String(normalizedPayload.phone).replace(/\D/g, '');
-    // Add source to identify this as a signup
-    normalizedPayload.source = 'signup';
+    // Normalize payload values for consistent storage
+    const normalizedEmail = payload.email ? String(payload.email).trim().toLowerCase() : '';
+    const normalizedPhone = payload.phone ? String(payload.phone).replace(/\D/g, '') : '';
 
-    // Create lead with custom lead id
+    // Create lead with custom lead id and flat fields
     const leadID = await generateLeadId();
     const lead = new Lead({
       leadID,
-      payload: normalizedPayload
+      email: normalizedEmail,
+      mobileNumbers: normalizedPhone ? [normalizedPhone] : [],
+      fullName: payload.fullName || '',
+      permanentLocation: payload.city || '',
+      planningToStudy: payload.country || '',
+      admittedUniversities: payload.university || '',
+      courseStartMonth: payload.intake || '',
+      source: 'signup'
     });
     await lead.save();
 
@@ -288,8 +300,8 @@ router.post('/initiate-signin', otpLimiter, async (req, res, next) => {
 
     const normalizedEmail = String(email).trim().toLowerCase();
     // Ensure an existing lead exists for this email (any source: callback or signup) before sending OTP
-    const existingLead = await Lead.findOne({ 'payload.email': normalizedEmail });
-    console.log('🔐 [initiate-signin] Email:', normalizedEmail, '| Found lead:', !!existingLead, existingLead ? `(source: ${existingLead.payload?.source})` : '');
+    const existingLead = await Lead.findOne({ email: normalizedEmail });
+    console.log('🔐 [initiate-signin] Email:', normalizedEmail, '| Found lead:', !!existingLead, existingLead ? `(source: ${existingLead.source})` : '');
     if (!existingLead) {
       console.log('❌ [initiate-signin] No lead found for this email, rejecting OTP request');
       return res.status(404).json({ ok: false, code: 'no-lead', message: 'No account found for this email. Please sign up.' });
@@ -349,7 +361,7 @@ router.post('/verify-signin', otpLimiter, async (req, res, next) => {
     const normalizedEmail = String(temp.email || temp.payload?.email).trim().toLowerCase();
 
     // Find an existing lead by email
-    const lead = await Lead.findOne({ 'payload.email': normalizedEmail });
+    const lead = await Lead.findOne({ email: normalizedEmail });
     if (!lead) {
       // remove temp too
       await TempRegistration.findByIdAndDelete(tempId);

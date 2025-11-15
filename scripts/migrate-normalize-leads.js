@@ -25,12 +25,12 @@ mongoose.connect(process.env.MONGO_URI, {
   console.log('\n📧 Normalizing emails...');
   try {
     const emailResults = await leadsCollection.updateMany(
-      { 'payload.email': { $exists: true, $ne: null } },
+      { email: { $exists: true, $ne: null } },
       [
         {
           $set: {
-            'payload.email': {
-              $toLower: '$payload.email'
+            email: {
+              $toLower: '$email'
             }
           }
         }
@@ -44,25 +44,23 @@ mongoose.connect(process.env.MONGO_URI, {
   // Step 2: Normalize phones (remove non-digits)
   console.log('\n📱 Normalizing phones...');
   try {
-    // Fetch all documents with phone
-    const docsWithPhone = await leadsCollection.find({
-      'payload.phone': { $exists: true, $ne: null }
+    // Fetch all documents with mobileNumbers array
+    const docsWithMobile = await leadsCollection.find({
+      mobileNumbers: { $exists: true, $ne: [] }
     }).toArray();
     
     let phoneUpdatedCount = 0;
-    for (const doc of docsWithPhone) {
-      if (doc.payload && doc.payload.phone) {
-        const normalized = String(doc.payload.phone).replace(/\D/g, '');
-        if (normalized !== String(doc.payload.phone)) {
-          await leadsCollection.updateOne(
-            { _id: doc._id },
-            { $set: { 'payload.phone': normalized } }
-          );
+    for (const doc of docsWithMobile) {
+      if (Array.isArray(doc.mobileNumbers) && doc.mobileNumbers.length) {
+        const normalizedArr = doc.mobileNumbers.map(m => String(m || '').replace(/\D/g, ''));
+        const changed = normalizedArr.some((v, i) => v !== String(doc.mobileNumbers[i] || ''));
+        if (changed) {
+          await leadsCollection.updateOne({ _id: doc._id }, { $set: { mobileNumbers: normalizedArr } });
           phoneUpdatedCount++;
         }
       }
     }
-    console.log(`✅ Updated ${phoneUpdatedCount} documents with normalized phones`);
+    console.log(`✅ Updated ${phoneUpdatedCount} documents with normalized mobile numbers`);
   } catch (err) {
     console.error('❌ Error normalizing phones:', err.message);
   }
@@ -76,7 +74,7 @@ mongoose.connect(process.env.MONGO_URI, {
   const samples = await leadsCollection.find().limit(3).toArray();
   console.log('\nSample normalized documents:');
   samples.forEach((doc, idx) => {
-    console.log(`  ${idx + 1}. leadID: ${doc.leadID}, email: ${doc.payload?.email}, phone: ${doc.payload?.phone}`);
+    console.log(`  ${idx + 1}. leadID: ${doc.leadID}, email: ${doc.email}, mobileNumbers: ${Array.isArray(doc.mobileNumbers) ? doc.mobileNumbers.join(',') : ''}`);
   });
   
   console.log('\n✅ Migration complete! Signup duplicate checks should now work.');
